@@ -13,12 +13,14 @@ from verificacion_laboratorio import ensure_current_source, immutable_json
 
 from extracteval.adapters.storage.json_store import JSONRunStore
 from extracteval.application.configuration import GovernanceAuthorization, load_configuration
-from extracteval.application.extraction import ExtractionExecution, load_extractor
+from extracteval.application.extraction import ExtractionExecution, extract_document, load_extractor
+from extracteval.application.pipeline import run_verification
 from extracteval.cli import main as extracteval_cli
 from extracteval.core.documents import Document
 from extracteval.core.hashing import content_hash
 from extracteval.core.verification import (
     ExtractionSnapshot,
+    IndependentVerification,
     ReconciledExtraction,
     VerificationInput,
     VerificationRunManifest,
@@ -84,7 +86,21 @@ def run_document(
     authorization: GovernanceAuthorization,
     a_config: Path,
     v_config: Path,
-) -> None:
+    *,
+    accept_saved_v_failure: bool = False,
+    continue_invalid_responses: bool = False,
+) -> tuple[str, str] | None:
+    vb_dir = output / "vb"
+    a_dir = output / "a"
+    if accept_saved_v_failure and not all(
+        path.is_file()
+        for path in (
+            a_dir / "manifest.json",
+            vb_dir / "manifest-all.json",
+            vb_dir / "verification.json",
+        )
+    ):
+        raise LabError("Continuar requiere una A y un fallo de V ya guardados con manifiesto.")
     document_path = output / "documento.json"
     governance_path = output / "gobierno.json"
     immutable_json(document_path, document.model_dump(mode="json"))
@@ -92,8 +108,7 @@ def run_document(
     immutable_json(governance_path, scoped.model_dump(mode="json"))
     common = ["--mode", "real", "--authorize-real", "--governance", str(governance_path)]
 
-    a_dir = output / "a"
-    if extracteval_cli(
+    a_status = extracteval_cli(
         [
             "extract",
             "--config",
@@ -104,8 +119,28 @@ def run_document(
             str(a_dir),
             *common,
         ]
-    ):
-        raise LabError("A terminó con un fallo o quedó interrumpida. Revisa su manifiesto.")
+    )
+    if a_status:
+        if not (a_dir / "manifest.json").is_file():
+            raise LabError("A no tiene un manifiesto terminal. Revisa el intento guardado.")
+        a_store = JSONRunStore(a_dir)
+        failed_a = a_store.get("execution", ExtractionExecution)
+        error = failed_a.audit.error
+        if (
+            continue_invalid_responses
+            and error is not None
+            and error.code == "invalid_response"
+            and failed_a.audit.response is not None
+        ):
+            settings, dictionary, prompt = load_extractor(a_config, {})
+            checked = extract_document(
+                document, dictionary, settings, prompt, None, a_store, mode="real"
+            )
+            if checked != failed_a or checked.document_hash != scoped.document_hash:
+                raise LabError("El fallo de A no coincide con la ejecución persistida.")
+            return "A", error.code
+        code = error.code if error else "sin_codigo"
+        raise LabError(f"A se detuvo ({code}). Revisa el intento guardado.")
     a_store = JSONRunStore(a_dir)
     a = a_store.get("extraction_a", ExtractionSnapshot)
     extraction = a_store.get("execution", ExtractionExecution)
@@ -113,11 +148,9 @@ def run_document(
         raise LabError("A no coincide con la nota y la ejecución persistidas.")
 
     entry = output / "entrada-vb.json"
-    immutable_json(
-        entry, VerificationInput(document=document, extraction_a=a).model_dump(mode="json")
-    )
-    vb_dir = output / "vb"
-    if extracteval_cli(
+    inputs = VerificationInput(document=document, extraction_a=a)
+    immutable_json(entry, inputs.model_dump(mode="json"))
+    if not accept_saved_v_failure and extracteval_cli(
         [
             "verify",
             "--config",
@@ -131,23 +164,53 @@ def run_document(
             *common,
         ]
     ):
-        raise LabError("V/B terminó con un fallo o quedó interrumpida. Revisa sus artefactos.")
+        if not (vb_dir / "manifest-all.json").is_file():
+            raise LabError("V/B no tiene un manifiesto terminal. Revisa el intento guardado.")
+        failed_v = JSONRunStore(vb_dir).get("verification", IndependentVerification)
+        error = failed_v.audit.error
+        if (
+            continue_invalid_responses
+            and error is not None
+            and error.code == "invalid_response"
+            and failed_v.audit.response is not None
+        ):
+            accept_saved_v_failure = True
+        else:
+            code = error.code if error else "sin_codigo"
+            raise LabError(f"V/B se detuvo ({code}). Revisa el intento guardado.")
 
     store = JSONRunStore(vb_dir)
     manifest = store.get("manifest-all", VerificationRunManifest)
+    if accept_saved_v_failure:
+        if manifest.status != "technical_failure":
+            raise LabError("La nota indicada no tiene un fallo terminal de V.")
+        _, dictionary, policy, verifier = load_configuration(v_config, {}, "real")
+        run_verification(inputs, dictionary, policy, verifier, store, None, mode="real")
+    verification = store.get("verification", IndependentVerification)
     b = store.get("extraction_b", ReconciledExtraction)
+    hashes = store.artifact_hashes()
+    terminal_failure = (
+        manifest.status == "technical_failure" and verification.audit.error is not None
+    )
     if (
         store.get("extraction_a", ExtractionSnapshot) != a
         or manifest.mode != "real"
-        or manifest.status != "completed"
+        or (accept_saved_v_failure and not terminal_failure)
+        or (not accept_saved_v_failure and manifest.status != "completed")
+        or content_hash(manifest.artifact_hashes) != manifest.output_hash
+        or any(hashes.get(name) != digest for name, digest in manifest.artifact_hashes.items())
+        or verification.document_hash != scoped.document_hash
         or b.document_hash != scoped.document_hash
         or b.base_extraction_id != a.base_extraction_id
         or b.base_extraction_hash != content_hash(a)
         or manifest.base_extraction_hash != b.base_extraction_hash
         or manifest.document_id != b.document_id
+        or manifest.verification_id != verification.verification_id
+        or b.verification_id != verification.verification_id
         or manifest.reconciliation_id != b.reconciliation_id
     ):
         raise LabError("El manifiesto no acredita el vínculo de B con la A guardada.")
+    return ("V", verification.audit.error.code) if verification.audit.error else None
 
 
 def main() -> None:
@@ -156,9 +219,25 @@ def main() -> None:
     parser.add_argument("--gobierno-base", type=Path, required=True)
     parser.add_argument("--ejecutar", action="store_true", help="Ejecutar A y V en OpenAI.")
     parser.add_argument("--limite", type=int, default=361, help="Primeras N notas del sorteo.")
+    parser.add_argument(
+        "--continuar-fallo-vb",
+        type=int,
+        action="append",
+        default=[],
+        metavar="NOTA",
+        help="Continuar tras el fallo terminal ya registrado de esta nota.",
+    )
+    parser.add_argument(
+        "--continuar-respuestas-invalidas",
+        action="store_true",
+        help="Conservar fallos terminales de A o V con una respuesta inválida guardada.",
+    )
     args = parser.parse_args()
     if not 1 <= args.limite <= 361:
         parser.error("--limite debe estar entre 1 y 361.")
+    accepted_failures = set(args.continuar_fallo_vb)
+    if any(not 1 <= note <= args.limite for note in accepted_failures):
+        parser.error("Los fallos aceptados deben estar dentro del límite de la ejecución.")
     lab = args.laboratorio.resolve()
     output = lab / "ejecuciones" / VERSION
     position = None
@@ -213,11 +292,35 @@ def main() -> None:
                     "plan_e5_sha256": file_digest(lab / "05_validez/plan_puntuacion_e5.json"),
                 },
             )
+            completed = failures_a = failures_v = 0
             for position, document in enumerate(documents[: args.limite], 1):
-                run_document(
-                    document, output / f"nota-{position:03d}", authorization, a_config, v_config
+                failure = run_document(
+                    document,
+                    output / f"nota-{position:03d}",
+                    authorization,
+                    a_config,
+                    v_config,
+                    accept_saved_v_failure=position in accepted_failures,
+                    continue_invalid_responses=args.continuar_respuestas_invalidas,
                 )
-                print(f"Notas completadas o recuperadas: {position}/{args.limite}", flush=True)
+                if failure:
+                    stage, code = failure
+                    failures_a += stage == "A"
+                    failures_v += stage == "V"
+                    print(
+                        f"Nota {position}. Fallo terminal {stage} conservado: {code}.", flush=True
+                    )
+                else:
+                    completed += 1
+                if accepted_failures or args.continuar_respuestas_invalidas:
+                    print(
+                        f"Notas verificadas: {position}/{args.limite} | "
+                        f"Completadas: {completed} | "
+                        f"Fallos A: {failures_a} | Fallos V: {failures_v}",
+                        flush=True,
+                    )
+                else:
+                    print(f"Notas completadas o recuperadas: {position}/{args.limite}", flush=True)
     except LabError as error:
         location = f"Nota {position}. " if position is not None else ""
         parser.exit(2, f"{location}{error}\n")
