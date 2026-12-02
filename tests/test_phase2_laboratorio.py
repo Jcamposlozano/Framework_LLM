@@ -92,6 +92,69 @@ def test_lab_demo_each_stage_and_progress(lab):
     assert execute_verification(lab) == 0
 
 
+def test_deepseek_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path):
+    from extraccion_laboratorio import prepare_extraction
+    from laboratorio_deepseek_e5 import DeepSeekAuthorization, run_one, setup_configuration
+
+    from extracteval.adapters.models.deepseek import ADAPTER_ID, DeepSeekChatModel
+    from extracteval.application.extraction import ExtractionExecution
+    from extracteval.core.hashing import content_hash
+
+    prepare_verification(lab, "e5-b-negacion-v1", regla_b_ficha=True)
+    config = prepare_extraction(lab, "e5-b-negacion-v1")
+    document = Document.model_validate_json((config.parent / "demo-documento.json").read_bytes())
+    payload = (config.parent / "demo-respuesta.json").read_text()
+    reference = {
+        "diccionario": read_profile_dictionary(lab),
+    }
+    write_json(lab / "04_referencia/referencia_consolidada_e4.json", reference)
+    a, v = setup_configuration(lab, "deepseek-test")
+    approval = DeepSeekAuthorization(
+        proveedor="deepseek",
+        alcance="extract_a_verify_v",
+        sorteo_sha256="a" * 64,
+        document_hash=content_hash(document),
+        authorization_reference="synthetic-fixture",
+        institutional_authorization=True,
+        personal_data_processing_authorized=True,
+        appropriately_deidentified=True,
+        retention_and_access_reviewed=True,
+        provider_transfer_authorized=True,
+    )
+    sent = []
+
+    def send(request, timeout):
+        sent.append(request)
+        return {
+            "model": "deepseek-test",
+            "choices": [{"finish_reason": "stop", "message": {"content": payload}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        }
+
+    model = DeepSeekChatModel("deepseek-test", send)
+    root = tmp_path / "deepseek"
+    assert run_one(document, root, approval, a, v, model) == "completa"
+    assert run_one(document, root, approval, a, v, model) == "completa"
+    assert len(sent) == 2
+    for request in sent:
+        assert request["model"] == "deepseek-test"
+        assert request["response_format"] == {"type": "json_object"}
+        assert "esquema JSON" in request["messages"][0]["content"]
+        input_payload = json.loads(request["messages"][1]["content"])
+        assert set(input_payload) == {"dictionary", "document"}
+        assert input_payload["document"]["document_id"] == document.document_id
+    saved = ExtractionExecution.model_validate_json((root / "a/execution.json").read_bytes())
+    assert saved.requested_configuration.extractor.adapter_id == ADAPTER_ID
+    assert saved.audit.response.model.engine == "deepseek"
+    assert saved.audit.response.usage.input_tokens == 5
+    assert not (lab / "ejecuciones/e5-b-negacion-v1").exists()
+
+
+def read_profile_dictionary(lab):
+    origin = lab / "configuraciones/verificacion/e5-b-negacion-v1/fuente.json"
+    return json.loads(origin.read_bytes())["source_dictionary"]
+
+
 @pytest.mark.parametrize(
     ("text", "rule_id", "offset_delta", "section", "expected"),
     [
