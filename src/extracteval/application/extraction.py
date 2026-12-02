@@ -41,6 +41,8 @@ from extracteval.core.verification import (
 )
 
 POSTPROCESSING_VERSION: Literal["extraction-mapping.v1"] = "extraction-mapping.v1"
+# The published OpenAI E5 run used this source revision with the same mapping.
+LEGACY_OPENAI_MAPPER_SHA256 = "fa4d75f34adee8da736c55d39e8c10fdb52bddfcbca8cc3d4278e826ab4d3a53"
 
 
 class ExtractorSettings(Contract):
@@ -139,6 +141,7 @@ def extract_document(
     *,
     mode: Literal["mock", "real"] = "mock",
     mock_payload_hash: Digest | None = None,
+    adapter_id: Identifier | None = None,
 ) -> ExtractionExecution:
     """One completed A per store. Interrupted attempts are never silently rerun."""
     if document.text is None:
@@ -164,21 +167,27 @@ def extract_document(
         max_output_tokens=settings.max_output_tokens, response_format=ResponseFormat.STRUCTURED
     )
     schema_ref, mapper_ref = extraction_schema_ref(), postprocessing_ref()
-    input_hash = content_hash(
-        {
-            "document": document.model_dump(mode="json"),
-            "dictionary": dictionary.model_dump(mode="json"),
-            "settings": settings.model_dump(mode="json"),
-            "schema": schema_ref.model_dump(mode="json"),
-            "mapper": mapper_ref.model_dump(mode="json"),
-            "mode": mode,
-            "mock_payload_hash": mock_payload_hash,
-        }
-    )
+    fingerprint = {
+        "document": document.model_dump(mode="json"),
+        "dictionary": dictionary.model_dump(mode="json"),
+        "settings": settings.model_dump(mode="json"),
+        "schema": schema_ref.model_dump(mode="json"),
+        "mapper": mapper_ref.model_dump(mode="json"),
+        "mode": mode,
+        "mock_payload_hash": mock_payload_hash,
+        **({"adapter_id": adapter_id} if adapter_id is not None else {}),
+    }
+    input_hash = content_hash(fingerprint)
     if store.exists("manifest"):
         manifest = store.get("manifest", ExtractionManifest)
         hashes = store.artifact_hashes()
-        if manifest.input_hash != input_hash or hashes != manifest.artifact_hashes:
+        expected_inputs = {input_hash}
+        if adapter_id is None and mode == "real":
+            legacy = mapper_ref.model_copy(update={"sha256": LEGACY_OPENAI_MAPPER_SHA256})
+            expected_inputs.add(
+                content_hash(fingerprint | {"mapper": legacy.model_dump(mode="json")})
+            )
+        if manifest.input_hash not in expected_inputs or hashes != manifest.artifact_hashes:
             raise ValueError("Extraction resume integrity mismatch")
         return store.get("execution", ExtractionExecution)
     if store.exists("request"):
@@ -222,7 +231,7 @@ def extract_document(
             sha256=settings.prompt_sha256,
         ),
         extractor=ModelBinding(
-            adapter_id="openai-responses" if mode == "real" else "mock",
+            adapter_id=adapter_id or ("openai-responses" if mode == "real" else "mock"),
             model=model.identity,
             parameters=parameters,
         ),

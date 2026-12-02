@@ -31,14 +31,14 @@ def plain(value):
     return result.isoformat() if isinstance(result, date) else result
 
 
-def note_outputs(document, root, a_config, v_config):
+def note_outputs(document, root, a_config, v_config, *, adapter_id=None):
     a_dir = root / "a"
     if not (a_dir / "manifest.json").is_file():
         raise LabError("Falta el manifiesto terminal de A.")
     a_store = JSONRunStore(a_dir)
     settings, dictionary, prompt = a_config
     extraction = extract_document(
-        document, dictionary, settings, prompt, None, a_store, mode="real"
+        document, dictionary, settings, prompt, None, a_store, mode="real", adapter_id=adapter_id
     )
     a = a_store.get("extraction_a", ExtractionSnapshot)
     if extraction.extraction_a != a or a.document_id != document.document_id:
@@ -140,6 +140,44 @@ def evaluate_pairs(rows, outcomes, *, require_complete_b=False):
     }
 
 
+def reference_rows(reference, plan, documents, dictionary):
+    rows = reference["registros"]
+    expected_ids = {document.document_id for document in documents}
+    variables = {variable.variable_id for variable in dictionary.variables}
+    expected_pairs = {(doc, key) for doc in expected_ids for key in variables}
+    by_key = {(row["document_id"], row["variable_id"]): row for row in rows}
+    mask = {(row["document_id"], row["variable_id"]): row for row in plan["pares"]}
+    if (
+        by_key.keys() != expected_pairs
+        or mask.keys() != expected_pairs
+        or len(rows) != len(expected_pairs)
+        or len(plan["pares"]) != len(expected_pairs)
+    ):
+        raise LabError("E4 o E5 no cubre el marco aprobado sin duplicados.")
+    for key, row in by_key.items():
+        is_date = dictionary.variable(key[1]).data_type == "date"
+        state = row["estado"]
+        value = row["valor"]
+        if is_date and state == "sin_fecha_determinable" and value is None:
+            rule = "fecha_sin_referencia_determinable"
+        elif state == "valor_registrado" and isinstance(value, str):
+            if is_date:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise LabError("E4 contiene una fecha con formato inválido.")
+                rule = "fecha_exacta"
+            else:
+                if value not in dictionary.variable(key[1]).categories:
+                    raise LabError("E4 contiene un valor categórico fuera del diccionario.")
+                rule = "categoria_exacta"
+        else:
+            raise LabError("E4 contiene estados incompatibles con la regla aprobada.")
+        if mask[key]["criterio"] != rule or mask[key]["en_pgec"] is not (
+            rule != "fecha_sin_referencia_determinable"
+        ):
+            raise LabError("Un par de E4 difiere de la regla aprobada en E5.")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--laboratorio", type=Path, required=True)
@@ -171,40 +209,7 @@ def main():
         reference = read_json(lab / "04_referencia/referencia_consolidada_e4.json")
         if read_json(v_root / "fuente.json")["source_dictionary"] != reference["diccionario"]:
             raise LabError("El diccionario de E4 difiere del origen de la configuración.")
-        rows = reference["registros"]
-        expected_ids = {document.document_id for document in documents}
-        variables = {variable.variable_id for variable in a_config[1].variables}
-        expected_pairs = {(doc, key) for doc in expected_ids for key in variables}
-        by_key = {(row["document_id"], row["variable_id"]): row for row in rows}
-        mask = {(row["document_id"], row["variable_id"]): row for row in plan["pares"]}
-        if (
-            by_key.keys() != expected_pairs
-            or mask.keys() != expected_pairs
-            or len(rows) != len(expected_pairs)
-            or len(plan["pares"]) != len(expected_pairs)
-        ):
-            raise LabError("E4 o E5 no cubre el marco aprobado sin duplicados.")
-        for key, row in by_key.items():
-            is_date = a_config[1].variable(key[1]).data_type == "date"
-            state = row["estado"]
-            value = row["valor"]
-            if is_date and state == "sin_fecha_determinable" and value is None:
-                rule = "fecha_sin_referencia_determinable"
-            elif state == "valor_registrado" and isinstance(value, str):
-                if is_date:
-                    if date.fromisoformat(value).isoformat() != value:
-                        raise LabError("E4 contiene una fecha con formato inválido.")
-                    rule = "fecha_exacta"
-                else:
-                    if value not in a_config[1].variable(key[1]).categories:
-                        raise LabError("E4 contiene un valor categórico fuera del diccionario.")
-                    rule = "categoria_exacta"
-            else:
-                raise LabError("E4 contiene estados incompatibles con la regla aprobada.")
-            if mask[key]["criterio"] != rule or mask[key]["en_pgec"] is not (
-                rule != "fecha_sin_referencia_determinable"
-            ):
-                raise LabError("Un par de E4 difiere de la regla aprobada en E5.")
+        rows = reference_rows(reference, plan, documents, a_config[1])
 
         outcomes, stages, errors, actions = {}, Counter(), defaultdict(Counter), Counter()
         for number, document in enumerate(documents, 1):
