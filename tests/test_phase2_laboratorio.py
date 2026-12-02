@@ -92,11 +92,15 @@ def test_lab_demo_each_stage_and_progress(lab):
     assert execute_verification(lab) == 0
 
 
-def test_deepseek_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path):
+@pytest.mark.parametrize("provider", ["deepseek", "gemini"])
+def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provider):
     from extraccion_laboratorio import prepare_extraction
-    from laboratorio_deepseek_e5 import DeepSeekAuthorization, run_one, setup_configuration
+    from laboratorio_deepseek_e5 import EXPERIMENT as DEEPSEEK
+    from laboratorio_gemini_e5 import EXPERIMENT as GEMINI
+    from laboratorio_proveedor_e5 import ProviderAuthorization, run_one, setup_configuration
 
-    from extracteval.adapters.models.deepseek import ADAPTER_ID, DeepSeekChatModel
+    from extracteval.adapters.models.deepseek import DeepSeekChatModel
+    from extracteval.adapters.models.gemini import GeminiModel
     from extracteval.application.extraction import ExtractionExecution
     from extracteval.core.hashing import content_hash
 
@@ -108,9 +112,11 @@ def test_deepseek_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path):
         "diccionario": read_profile_dictionary(lab),
     }
     write_json(lab / "04_referencia/referencia_consolidada_e4.json", reference)
-    a, v = setup_configuration(lab, "deepseek-test")
-    approval = DeepSeekAuthorization(
-        proveedor="deepseek",
+    experiment = DEEPSEEK if provider == "deepseek" else GEMINI
+    model_id = f"{provider}-test"
+    a, v = setup_configuration(lab, model_id, experiment)
+    approval = ProviderAuthorization(
+        proveedor=provider,
         alcance="extract_a_verify_v",
         sorteo_sha256="a" * 64,
         document_hash=content_hash(document),
@@ -126,27 +132,58 @@ def test_deepseek_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path):
     def send(request, timeout):
         sent.append(request)
         return {
-            "model": "deepseek-test",
+            "model": model_id,
             "choices": [{"finish_reason": "stop", "message": {"content": payload}}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 3},
         }
 
-    model = DeepSeekChatModel("deepseek-test", send)
-    root = tmp_path / "deepseek"
-    assert run_one(document, root, approval, a, v, model) == "completa"
-    assert run_one(document, root, approval, a, v, model) == "completa"
+    def send_gemini(requested_model, request, timeout):
+        assert requested_model == model_id
+        sent.append(request)
+        return {
+            "modelVersion": "gemini-test-effective",
+            "responseId": "-synthetic",
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "hidden", "thought": True}, {"text": payload}]},
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3},
+        }
+
+    model = (
+        DeepSeekChatModel(model_id, send)
+        if provider == "deepseek"
+        else GeminiModel(model_id, send_gemini)
+    )
+    root = tmp_path / provider
+    assert run_one(document, root, approval, a, v, model, experiment) == "completa"
+    assert run_one(document, root, approval, a, v, model, experiment) == "completa"
     assert len(sent) == 2
     for request in sent:
-        assert request["model"] == "deepseek-test"
-        assert request["response_format"] == {"type": "json_object"}
-        assert "esquema JSON" in request["messages"][0]["content"]
-        input_payload = json.loads(request["messages"][1]["content"])
+        if provider == "deepseek":
+            assert request["model"] == model_id
+            assert request["response_format"] == {"type": "json_object"}
+            assert "esquema JSON" in request["messages"][0]["content"]
+            content = request["messages"][1]["content"]
+        else:
+            config = request["generationConfig"]
+            assert config["responseMimeType"] == "application/json"
+            schema = config["responseJsonSchema"]
+            assert schema["properties"]["contract_version"]["enum"] == ["1.0"]
+            assert "pattern" not in json.dumps(schema)
+            content = request["contents"][0]["parts"][0]["text"]
+        input_payload = json.loads(content)
         assert set(input_payload) == {"dictionary", "document"}
         assert input_payload["document"]["document_id"] == document.document_id
     saved = ExtractionExecution.model_validate_json((root / "a/execution.json").read_bytes())
-    assert saved.requested_configuration.extractor.adapter_id == ADAPTER_ID
-    assert saved.audit.response.model.engine == "deepseek"
+    assert saved.requested_configuration.extractor.adapter_id == experiment.adapter_id
+    assert saved.audit.response.model.engine == provider
     assert saved.audit.response.usage.input_tokens == 5
+    if provider == "gemini":
+        assert saved.audit.response.model.model_id == "gemini-test-effective"
+        assert saved.audit.response.provider_request_id == "gemini:-synthetic"
     assert not (lab / "ejecuciones/e5-b-negacion-v1").exists()
 
 
