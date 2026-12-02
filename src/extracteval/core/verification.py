@@ -1,7 +1,7 @@
 """Phase 2 contracts. Agreement and documentary support do not imply clinical truth."""
 
 from enum import StrEnum
-from typing import Literal, Protocol, Self, TypeVar
+from typing import Annotated, Literal, Protocol, Self, TypeVar
 
 from pydantic import (
     Field,
@@ -157,10 +157,16 @@ ComparisonRelation = Literal[
 ]
 
 
+# A comparison prefixes an identifier with its source and finding category.
+ComparisonFinding = Annotated[
+    Identifier, Field(max_length=128 + len("verifier:potential_inconsistency:"))
+]
+
+
 class VariableComparison(Contract):
     variable_id: Identifier
     relation: ComparisonRelation
-    findings: tuple[Identifier, ...] = ()
+    findings: tuple[ComparisonFinding, ...] = ()
     normalization_rule_ids: tuple[Identifier, ...] = ()
 
 

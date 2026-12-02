@@ -27,6 +27,7 @@ from extracteval.core.specification import (
     OperationalDictionary,
 )
 from extracteval.core.verification import (
+    ComparisonResult,
     ExtractionSnapshot,
     ReconciledExtraction,
     ReconciliationPolicy,
@@ -525,11 +526,17 @@ def test_interrupted_verifier_is_never_silently_called_again(setup_phase2, tmp_p
     assert not store.exists("comparison")
 
 
+@pytest.mark.parametrize("uncertainty_flag", ["", "x" * 128])
 def test_completed_verifier_survives_interruption_before_comparison(
-    setup_phase2, tmp_path, monkeypatch
+    setup_phase2, tmp_path, monkeypatch, uncertainty_flag
 ):
     dictionary, policy, config, inputs, payload = setup_phase2
     store = JSONRunStore(tmp_path / "saved-v")
+    if uncertainty_flag:
+        proposal = payload.variables[0].model_copy(
+            update={"uncertainty_flags": (uncertainty_flag,)}
+        )
+        payload = payload.model_copy(update={"variables": (proposal, *payload.variables[1:])})
     model = MockVerifierModel([payload])
     original = IndependentVerifier.verify_independently
 
@@ -543,6 +550,10 @@ def test_completed_verifier_survives_interruption_before_comparison(
     assert store.exists("verification") and not store.exists("comparison")
     manifest = run_verification(inputs, dictionary, policy, config, store, None)
     assert manifest.status == "completed" and len(model.requests) == 1
+    assert store.exists("extraction_b")
+    if uncertainty_flag:
+        comparison = store.get("comparison", ComparisonResult)
+        assert f"verifier:uncertainty:{uncertainty_flag}" in comparison.variables[0].findings
 
 
 def test_reconcile_rejects_stale_comparison(setup_phase2):
