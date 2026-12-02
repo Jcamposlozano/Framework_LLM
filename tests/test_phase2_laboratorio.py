@@ -92,13 +92,15 @@ def test_lab_demo_each_stage_and_progress(lab):
     assert execute_verification(lab) == 0
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "gemini"])
+@pytest.mark.parametrize("provider", ["deepseek", "gemini", "claude"])
 def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provider):
     from extraccion_laboratorio import prepare_extraction
+    from laboratorio_claude_e5 import EXPERIMENT as CLAUDE
     from laboratorio_deepseek_e5 import EXPERIMENT as DEEPSEEK
     from laboratorio_gemini_e5 import EXPERIMENT as GEMINI
     from laboratorio_proveedor_e5 import ProviderAuthorization, run_one, setup_configuration
 
+    from extracteval.adapters.models.anthropic import ClaudeModel
     from extracteval.adapters.models.deepseek import DeepSeekChatModel
     from extracteval.adapters.models.gemini import GeminiModel
     from extracteval.application.extraction import ExtractionExecution
@@ -112,7 +114,7 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
         "diccionario": read_profile_dictionary(lab),
     }
     write_json(lab / "04_referencia/referencia_consolidada_e4.json", reference)
-    experiment = DEEPSEEK if provider == "deepseek" else GEMINI
+    experiment = {"deepseek": DEEPSEEK, "gemini": GEMINI, "claude": CLAUDE}[provider]
     model_id = f"{provider}-test"
     a, v = setup_configuration(lab, model_id, experiment)
     approval = ProviderAuthorization(
@@ -152,11 +154,27 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
             "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3},
         }
 
-    model = (
-        DeepSeekChatModel(model_id, send)
-        if provider == "deepseek"
-        else GeminiModel(model_id, send_gemini)
-    )
+    def send_claude(request, timeout):
+        sent.append(request)
+        return {
+            "model": "claude-test-effective",
+            "id": "msg_synthetic",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": payload}],
+            "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 1,
+                "cache_read_input_tokens": 2,
+                "output_tokens": 3,
+            },
+        }
+
+    if provider == "deepseek":
+        model = DeepSeekChatModel(model_id, send)
+    elif provider == "gemini":
+        model = GeminiModel(model_id, send_gemini)
+    else:
+        model = ClaudeModel(model_id, send_claude)
     root = tmp_path / provider
     assert run_one(document, root, approval, a, v, model, experiment) == "completa"
     assert run_one(document, root, approval, a, v, model, experiment) == "completa"
@@ -167,13 +185,24 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
             assert request["response_format"] == {"type": "json_object"}
             assert "esquema JSON" in request["messages"][0]["content"]
             content = request["messages"][1]["content"]
-        else:
+        elif provider == "gemini":
             config = request["generationConfig"]
             assert config["responseMimeType"] == "application/json"
             schema = config["responseJsonSchema"]
             assert schema["properties"]["contract_version"]["enum"] == ["1.0"]
             assert "pattern" not in json.dumps(schema)
             content = request["contents"][0]["parts"][0]["text"]
+        else:
+            assert request["model"] == model_id
+            assert request["max_tokens"] > 0
+            format_ = request["output_config"]["format"]
+            assert format_["type"] == "json_schema"
+            schema = format_["schema"]
+            assert schema["properties"]["contract_version"]["enum"] == ["1.0"]
+            assert schema["additionalProperties"] is False
+            assert schema["$defs"]
+            assert "pattern" not in json.dumps(schema)
+            content = request["messages"][0]["content"]
         input_payload = json.loads(content)
         assert set(input_payload) == {"dictionary", "document"}
         assert input_payload["document"]["document_id"] == document.document_id
@@ -184,6 +213,9 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
     if provider == "gemini":
         assert saved.audit.response.model.model_id == "gemini-test-effective"
         assert saved.audit.response.provider_request_id == "gemini:-synthetic"
+    if provider == "claude":
+        assert saved.audit.response.model.model_id == "claude-test-effective"
+        assert saved.audit.response.provider_request_id == "msg_synthetic"
     assert not (lab / "ejecuciones/e5-b-negacion-v1").exists()
 
 
