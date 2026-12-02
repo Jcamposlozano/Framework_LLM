@@ -18,24 +18,35 @@ from extracteval.adapters.storage.json_store import JSONRunStore
 from extracteval.application.configuration import GovernanceAuthorization, load_configuration
 from extracteval.application.extraction import (
     ExtractionExecution,
+    ExtractorSettings,
     extract_document,
     load_extractor,
     postprocessing_ref,
 )
 from extracteval.application.pipeline import run_verification
-from extracteval.application.verification import IndependentVerifier
+from extracteval.application.verification import IndependentVerifier, strict_schema
 from extracteval.core.base import Digest
+from extracteval.core.exceptions import ProviderFailure
 from extracteval.core.hashing import content_hash
-from extracteval.core.models import ModelIdentity
+from extracteval.core.models import (
+    ModelIdentity,
+    ModelParameters,
+    ModelRequest,
+    ResponseFormat,
+)
 from extracteval.core.ports import ModelPort
-from extracteval.core.verification import IndependentVerification, VerificationInput
+from extracteval.core.verification import (
+    IndependentVerification,
+    VerificationInput,
+    VerificationPayload,
+)
 
 STAGES = ("completa", "fallo_a", "fallo_v")
 TERMINAL = {"invalid_response", "timeout"}
 
 
 class ProviderAuthorization(GovernanceAuthorization):
-    proveedor: Literal["deepseek", "gemini"]
+    proveedor: Literal["deepseek", "gemini", "claude"]
     alcance: Literal["extract_a_verify_v"]
     sorteo_sha256: Digest
 
@@ -43,7 +54,7 @@ class ProviderAuthorization(GovernanceAuthorization):
 @dataclass(frozen=True)
 class Experiment:
     name: str
-    engine: Literal["deepseek", "gemini"]
+    engine: Literal["deepseek", "gemini", "claude"]
     label: str
     adapter_id: str
     adapter_path: Path
@@ -267,11 +278,38 @@ def score(lab, root, documents, a_config, v_config, run_protocol, experiment):
     print(f"Informe local: {output}")
 
 
+def probe_model(model: ModelPort, settings: ExtractorSettings) -> None:
+    request = ModelRequest(
+        execution_id="synthetic-provider-probe",
+        request_id="synthetic-provider-probe-request",
+        instructions="Devuelve únicamente un objeto JSON conforme al esquema.",
+        content="Prueba sintética sin datos clínicos. Devuelve una lista de variables vacía.",
+        parameters=ModelParameters(
+            max_output_tokens=settings.max_output_tokens,
+            response_format=ResponseFormat.STRUCTURED,
+        ),
+        response_schema=strict_schema(VerificationPayload.model_json_schema()),
+        timeout_seconds=settings.request_timeout,
+    )
+    try:
+        response = model.generate(request)
+        payload = VerificationPayload.model_validate_json(response.structured_json or "")
+    except ProviderFailure as error:
+        details = ", ".join(error.errors)
+        status = f"{error.code} ({details})" if details else error.code
+        raise LabError(f"Falló la prueba sintética: {status}.") from None
+    except ValueError:
+        raise LabError("La respuesta sintética no pasó la validación JSON local.") from None
+    if payload.variables:
+        raise LabError("La respuesta sintética debía contener una lista de variables vacía.")
+    print(f"Generación sintética y esquema validados | Modelo efectivo: {response.model.model_id}")
+
+
 def main(experiment: Experiment) -> None:
     parser = argparse.ArgumentParser(
         description=f"Preparar, ejecutar y puntuar {experiment.label} en la muestra E5."
     )
-    parser.add_argument("fase", choices=("preparar", "ejecutar", "evaluar"))
+    parser.add_argument("fase", choices=("preparar", "probar", "ejecutar", "evaluar"))
     parser.add_argument("--laboratorio", type=Path, required=True)
     parser.add_argument(
         "--modelo", help=f"ID exacto de {experiment.label}, requerido en la primera preparación."
@@ -326,6 +364,12 @@ def main(experiment: Experiment) -> None:
             return
         if args.fase == "evaluar":
             score(lab, root, documents, a_cfg, v_cfg, expected, experiment)
+            return
+        if args.fase == "probar":
+            key = os.environ.get(experiment.key_env, "")
+            if not key:
+                raise LabError(f"Falta {experiment.key_env} en el entorno local.")
+            probe_model(experiment.make_model(model_id, key), a_cfg[0])
             return
         if not args.autorizacion:
             raise LabError(
