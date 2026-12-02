@@ -1,7 +1,7 @@
 """Extraction outcomes with orthogonal semantic and operational dimensions."""
 
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -28,7 +28,8 @@ class TechnicalError(Contract):
 
 
 class ValidationFinding(Contract):
-    code: Identifier
+    # Extraction prefixes the model's uncertainty code before recording it.
+    code: Annotated[Identifier, Field(max_length=128 + len("uncertainty:"))]
     severity: Literal["warning", "contradiction", "invalidating_error"]
     rule: ArtifactRef | None = None
 

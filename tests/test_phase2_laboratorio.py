@@ -110,6 +110,10 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
     config = prepare_extraction(lab, "e5-b-negacion-v1")
     document = Document.model_validate_json((config.parent / "demo-documento.json").read_bytes())
     payload = (config.parent / "demo-respuesta.json").read_text()
+    if provider == "claude":
+        response = json.loads(payload)
+        response["variables"][0]["uncertainty_flags"] = ["x" * 128]
+        payload = json.dumps(response)
     reference = {
         "diccionario": read_profile_dictionary(lab),
     }
@@ -216,6 +220,10 @@ def test_provider_uses_same_dictionary_blind_v_and_resumes(lab, tmp_path, provid
     if provider == "claude":
         assert saved.audit.response.model.model_id == "claude-test-effective"
         assert saved.audit.response.provider_request_id == "msg_synthetic"
+        findings = {
+            finding.code for result in saved.extraction_a.results for finding in result.findings
+        }
+        assert "uncertainty:" + "x" * 128 in findings
     assert not (lab / "ejecuciones/e5-b-negacion-v1").exists()
 
 
